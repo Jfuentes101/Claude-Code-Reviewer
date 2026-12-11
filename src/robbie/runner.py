@@ -267,14 +267,23 @@ def _docker_argv(
         "-v", f"{repo.bare}:/bare:ro",
         "-e", f"REPO_SLUG={repo.slug}",
         # empty for an issue: there is no PR to check out, and the entrypoint
-        # reads that as "stay on CRITERIA_REF" rather than guessing
+        # reads that as "stay on TRUNK_REF" rather than guessing
         "-e", f"PR_NUMBER={meta.number if isinstance(meta, PrMeta) else ''}",
         "-e", f"PR_URL={meta.url}",
-        "-e", f"REVIEW_COMMAND={repo.review_command}",
+        # Plural and colon-separated, in order. Renamed rather than overloaded so
+        # version skew fails loudly: an entrypoint still reading REVIEW_COMMAND
+        # would take "a.md:b.md" for one path and 404 on a file nobody named.
+        "-e", f"REVIEW_COMMANDS={':'.join(repo.review_command)}",
         "-e", f"REVIEW_EFFORT={cfg.review_effort}",
-        "-e", f"BASE_REF={getattr(meta, 'base_ref', repo.criteria_ref)}",
-        # the diff is judged against BASE_REF; the criteria come from here
+        "-e", f"BASE_REF={getattr(meta, 'base_ref', repo.trunk)}",
+        # The diff is judged against BASE_REF; the criteria come from here — and
+        # from another repo entirely when criteria_repo says so, which is what
+        # puts the rules out of reach of the repo being judged.
+        "-e", f"CRITERIA_SLUG={repo.criteria_slug}",
         "-e", f"CRITERIA_REF={repo.criteria_ref}",
+        # The reviewed repo's trunk, for the runs with no PR to check out. Not
+        # CRITERIA_REF: that may be a ref in a repo this container never clones.
+        "-e", f"TRUNK_REF={repo.trunk}",
         "-e", f"REVIEW_MODE={mode}",
     ]
     if mode == "review":

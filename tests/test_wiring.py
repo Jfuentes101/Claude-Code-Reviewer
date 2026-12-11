@@ -71,7 +71,7 @@ def _issue(**kw) -> IssueMeta:
 
 
 def test_an_issue_run_carries_no_pr_to_check_out(tmp_path):
-    """An empty PR_NUMBER is what tells the entrypoint to stay on the criteria ref.
+    """An empty PR_NUMBER is what tells the entrypoint to stay on the trunk ref.
     Passing the issue number there would check out a pull request with that id —
     a different, unrelated change, on a repo where both are numbered together."""
     cfg = _cfg(tmp_path)
@@ -79,7 +79,7 @@ def test_an_issue_run_carries_no_pr_to_check_out(tmp_path):
 
     assert "PR_NUMBER=" in argv
     assert "PR_URL=https://x/12" in argv
-    assert f"BASE_REF={cfg.repos[0].criteria_ref}" in argv
+    assert f"BASE_REF={cfg.repos[0].trunk}" in argv
 
 
 def test_a_pr_run_still_carries_its_number(tmp_path):
@@ -211,6 +211,116 @@ def test_a_criteria_ref_that_could_forge_a_query_string_refuses_to_boot():
             slug="acme/app", reviewer_login="rev", bare=Path("/srv/mirrors/app.git"),
             criteria_ref="main&path=elsewhere",
         )
+
+
+def _repo(**kw) -> RepoConfig:
+    base = dict(slug="acme/app", reviewer_login="rev", bare=Path("/srv/mirrors/app.git"))
+    return RepoConfig(**{**base, **kw})
+
+
+def test_the_criteria_come_from_the_reviewed_repo_by_default(tmp_path):
+    """The negative control for the two tests below: with neither key set, nothing
+    about where the rules come from moves. Every config written before they
+    existed has to keep meaning what it meant."""
+    cfg = _cfg(tmp_path)
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "CRITERIA_SLUG=acme/app" in argv
+    assert "TRUNK_REF=main" in argv
+
+
+def test_criteria_can_live_in_a_repo_the_reviewed_one_cannot_push_to(tmp_path):
+    """`criteria_ref` keeps a PR from CHOOSING its rules by targeting a branch as
+    its base. It says nothing about someone PUSHING to that branch, because the
+    branch is in the repo under review — so everyone who can write there can
+    rewrite the rules they are judged by. A criteria repo is how the rules leave
+    that blast radius; the clone and the diff stay on the repo under review."""
+    cfg = _cfg(tmp_path, repos=[_repo(
+        criteria_repo="acme/review-criteria", criteria_ref="v3", trunk_ref="main",
+    )])
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "CRITERIA_SLUG=acme/review-criteria" in argv
+    assert "CRITERIA_SLUG=acme/app" not in argv
+    assert "CRITERIA_REF=v3" in argv
+    assert "REPO_SLUG=acme/app" in argv
+
+
+def test_the_trunk_is_not_the_ref_the_criteria_were_read_from(tmp_path):
+    """The conflation this pair removes. A run with no PR checks out TRUNK_REF and
+    a fix run rebases onto it, both against the repo that was cloned — so a ref
+    that only exists in the criteria repo cannot stand in for it. They were the
+    same string for one repo on one branch, never the same thing."""
+    cfg = _cfg(tmp_path, repos=[_repo(
+        criteria_repo="acme/review-criteria", criteria_ref="v3", trunk_ref="develop",
+    )])
+    repo = cfg.repos[0]
+    argv = _docker_argv(cfg, _secrets(), repo, _issue(), name="n")
+    assert "TRUNK_REF=develop" in argv
+    assert "TRUNK_REF=v3" not in argv
+    # and the diff base an issue never named follows the trunk, not the criteria
+    assert "BASE_REF=develop" in argv
+
+
+def test_criteria_elsewhere_without_a_trunk_here_refuses_to_boot():
+    """The one combination that cannot mean anything. Falling back to
+    `criteria_ref` would check out a ref in the wrong repo; defaulting to "main"
+    would be the same bug wearing a friendlier face. Both are silent."""
+    with pytest.raises(ValueError, match="trunk_ref"):
+        _repo(criteria_repo="acme/review-criteria", criteria_ref="v3")
+
+
+def test_one_review_command_written_as_a_string_still_arrives_alone(tmp_path):
+    """The negative control for the list, and it has to pass a STRING to be one.
+    YAML gives a bare string for every config written before the list existed, so
+    that is the path backward compatibility actually rides on — asserting the
+    default instead tests a tuple that was never normalised, and passes with the
+    normaliser deleted. It did, which is how this test got rewritten."""
+    cfg = _cfg(tmp_path, repos=[_repo(review_command="custom/one.md")])
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "REVIEW_COMMANDS=custom/one.md" in argv
+    assert cfg.repos[0].review_command == ("custom/one.md",)
+
+
+def test_the_default_review_command_is_a_single_file(tmp_path):
+    cfg = _cfg(tmp_path)
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "REVIEW_COMMANDS=.claude/commands/code-review.md" in argv
+
+
+def test_review_commands_keep_the_order_they_were_configured_in(tmp_path):
+    """Order is the contract: the shared method first, this app's rules last, so
+    a repo's own exception has the last word over the standard it narrows.
+    Reversed, every app would be judged by the general case."""
+    cfg = _cfg(tmp_path, repos=[_repo(
+        criteria_repo="acme/review-criteria", trunk_ref="main",
+        review_command=["shared/method.md", "apps/acme.md"],
+    )])
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "REVIEW_COMMANDS=shared/method.md:apps/acme.md" in argv
+
+
+def test_a_review_command_that_could_forge_an_api_call_refuses_to_boot():
+    """Each is interpolated into an API path, and the set is passed colon
+    separated — so a colon splits one path into two fetches, and the query
+    characters reach a file nobody configured."""
+    for bad in ("a.md:b.md", "a.md?ref=x", "../../../etc/passwd", "/abs/a.md", "a b.md"):
+        with pytest.raises(ValueError):
+            _repo(review_command=[bad])
+
+
+def test_an_empty_review_command_list_refuses_to_boot():
+    """Nothing to fetch means a review with no criteria at all, which would read
+    as a model declining to find anything rather than as a misconfiguration."""
+    with pytest.raises(ValueError):
+        _repo(review_command=[])
+
+
+def test_a_criteria_repo_that_is_not_one_owner_and_one_name_refuses_to_boot():
+    """It is interpolated into an API path, so the same reasoning as the query
+    string above: a value that can carry a second path segment or a parameter
+    reaches a file nobody configured."""
+    for bad in ("acme/app?ref=x", "acme/app/extra", "../../etc", "acme", "acme/"):
+        with pytest.raises(ValueError):
+            _repo(criteria_repo=bad, trunk_ref="main")
 
 
 def test_the_image_is_the_last_argument(tmp_path):

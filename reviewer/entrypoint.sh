@@ -3,11 +3,17 @@
 # envelope to stdout, touches nothing on the host.
 set -euo pipefail
 
-: "${REPO_SLUG:?}" "${PR_URL:?}" "${REVIEW_COMMAND:?}" "${BASE_REF:?}"
+: "${REPO_SLUG:?}" "${PR_URL:?}" "${REVIEW_COMMANDS:?}" "${BASE_REF:?}"
 # empty on an issue run: there is no PR, and the checkout below is skipped
 : "${PR_NUMBER?}"
 # unset means an orchestrator too old to pin it, which is the bug this closes
 : "${CRITERIA_REF:?}"
+# Required for the same reason, and the reason is the same bug one layer along: an
+# orchestrator that sends neither is one that still has CRITERIA_REF doing both
+# jobs, and the fallback it would need here ("assume the criteria are in the repo
+# under review, assume its trunk is the criteria ref") is plausible, silent, and
+# wrong for every repo that set criteria_repo.
+: "${CRITERIA_SLUG:?}" "${TRUNK_REF:?}"
 
 preamble="$(cat)"
 MODE="${REVIEW_MODE:-review}"
@@ -40,35 +46,49 @@ if [ -n "$PR_NUMBER" ]; then
 elif [[ "$MODE" == "fix" ]]; then
   # offline by construction: the mirror is all a fix run gets, and the PR tool
   # rebases onto a fresh trunk anyway when it applies the patch
-  git checkout --quiet "origin/$CRITERIA_REF"
+  git checkout --quiet "origin/$TRUNK_REF"
 else
   # an issue is asked about trunk, and about a trunk fresher than the mirror:
   # the answer is which code a report lands in, and the mirror lags every push
-  git fetch --quiet origin "$CRITERIA_REF"
+  git fetch --quiet origin "$TRUNK_REF"
   git checkout --quiet FETCH_HEAD
 fi
 
-# The review criteria come from CRITERIA_REF, never from the checkout and never
-# from BASE_REF: a PR must not be able to rewrite the rules it is judged by, and
-# it chooses its own base branch. Same reason the CLI runs with
+# The review criteria come from CRITERIA_SLUG@CRITERIA_REF, never from the
+# checkout and never from BASE_REF: a PR must not be able to rewrite the rules it
+# is judged by, and it chooses its own base branch. CRITERIA_SLUG is usually the
+# repo under review and does not have to be — pointed at a repo its authors
+# cannot push to, the sentence above is true of everyone who can write to this
+# one, not just of the PR. Same reason the CLI runs with
 # --setting-sources user below, which keeps a .claude/ added by this PR from being
 # loaded as instructions. Fetched over the API rather than with git, which has no
 # credentials of its own here, and to avoid pulling a whole branch for one file.
 body=""
 if [[ "$MODE" == "review" ]]; then
-  if ! body="$(gh api "repos/$REPO_SLUG/contents/$REVIEW_COMMAND?ref=$CRITERIA_REF" \
-                -H "Accept: application/vnd.github.raw" 2>/dev/null)"; then
-    echo "entrypoint: $REVIEW_COMMAND not found on $CRITERIA_REF" >&2
-    exit 3
-  fi
-  # frontmatter out, $ARGUMENTS in. Variable expansion, never eval: backticks
-  # inside the command file stay literal data. Keep it that way.
-  body="$(awk 'NR==1&&/^---/{f=1;next} f&&/^---/{f=0;next} !f' <<<"$body")"
-  body="${body//\$ARGUMENTS/$PR_URL}"
-  body="
+  # REVIEW_COMMANDS is a colon-separated list in the order the config gave: the
+  # method every app shares first, what is specific to this one last, so the
+  # specific has the last word. Each is announced with its own position and name
+  # rather than run together, because a model reading one undifferentiated wall
+  # cannot tell a general standard from this repo's exception to it.
+  IFS=':' read -r -a _commands <<< "$REVIEW_COMMANDS"
+  _total="${#_commands[@]}"
+  _i=0
+  for _cmd in "${_commands[@]}"; do
+    _i=$((_i + 1))
+    if ! part="$(gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
+                  -H "Accept: application/vnd.github.raw" 2>/dev/null)"; then
+      echo "entrypoint: $_cmd not found on $CRITERIA_SLUG@$CRITERIA_REF" >&2
+      exit 3
+    fi
+    # frontmatter out, $ARGUMENTS in. Variable expansion, never eval: backticks
+    # inside the command file stay literal data. Keep it that way.
+    part="$(awk 'NR==1&&/^---/{f=1;next} f&&/^---/{f=0;next} !f' <<<"$part")"
+    part="${part//\$ARGUMENTS/$PR_URL}"
+    body="$body
 
---- review command follows (\$ARGUMENTS = $PR_URL) ---
-$body"
+--- review command $_i/$_total: $_cmd (\$ARGUMENTS = $PR_URL) ---
+$part"
+  done
 fi
 
 # A fix image carries a runtime and a database; the review image does not, and a
