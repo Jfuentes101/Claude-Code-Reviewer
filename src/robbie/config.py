@@ -141,10 +141,35 @@ class RepoConfig(_Strict):
     # self-queue (a review request cannot name the author, so these are
     # otherwise invisible to the daemon). Off by default.
     self_review: bool = False
-    review_command: str = ".claude/commands/code-review.md"
+    # One file, or several concatenated in the order given. Several is how a
+    # method shared by every app sits above the rules of one app without being
+    # copied per app: the copy is what drifts, and a reviewer judging one repo by
+    # another's stale method is the quiet kind of wrong. Order is the contract —
+    # general first, specific last, so the specific has the last word.
+    review_command: tuple[str, ...] = (".claude/commands/code-review.md",)
     # Where `review_command` is read from. Not the PR's base branch: the PR picks
     # that, and the rules it is judged by are not its to choose.
     criteria_ref: str = Field(default="main", pattern=r"^[A-Za-z0-9._/-]+$")
+    # WHICH REPO the criteria are read from. Unset means the repo under review,
+    # which is the whole of the old behaviour.
+    #
+    # Set, and the rules leave the reach of everyone who can push to the repo
+    # being judged. That is the property the comment above only half delivers:
+    # `criteria_ref` stops a PR from CHOOSING its rules by targeting a branch, and
+    # does nothing about a colleague pushing to the branch it names. A criteria
+    # repo the reviewed repo's writers do not share closes the other half — and
+    # is also the only way to run one methodology across several repos.
+    criteria_repo: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+    )
+    # The REVIEWED repo's trunk: what an issue run checks out, what a fix run
+    # rebases onto, and the diff base when no PR named one.
+    #
+    # This was `criteria_ref` doing a third job, which held while one repo on one
+    # branch made them the same string — they were never the same THING. With
+    # criteria in another repo that default is a ref from repo A used to check out
+    # repo B, so `criteria_repo` requires this to be set and says so at boot.
+    trunk_ref: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._/-]+$")
     slack_channel: str | None = None
     image: str = "robbie-reviewer:latest"
     # CodeRabbit reports its review as a commit status; it is never a broken build
@@ -186,6 +211,61 @@ class RepoConfig(_Strict):
     @property
     def name(self) -> str:
         return self.slug.split("/", 1)[1]
+
+    @field_validator("review_command", mode="before")
+    @classmethod
+    def _one_or_many(cls, v: object) -> object:
+        return (v,) if isinstance(v, str) else v
+
+    @field_validator("review_command", mode="after")
+    @classmethod
+    def _each_command_is_a_plain_path(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        """Each one is interpolated into an API path and the set is passed as a
+        colon-separated list, so the characters that could forge either are
+        refused here rather than producing a fetch nobody configured. Same
+        reasoning as the `criteria_ref` pattern, applied per element because
+        pydantic cannot pattern-match inside a tuple.
+        """
+        if not v:
+            raise ValueError("review_command needs at least one file")
+        for path in v:
+            if (not re.fullmatch(r"[A-Za-z0-9._/-]+", path)
+                    or ".." in path or path.startswith("/")):
+                raise ValueError(
+                    f"review_command {path!r} must be a plain repo-relative path: "
+                    "letters, digits, dot, dash, underscore and / only, no '..', "
+                    "no leading '/', and no ':' (it separates the list)."
+                )
+        return v
+
+    @property
+    def criteria_slug(self) -> str:
+        """Which repo the review command is read from."""
+        return self.criteria_repo or self.slug
+
+    @property
+    def trunk(self) -> str:
+        """The reviewed repo's trunk. See `trunk_ref` for why it is not
+        `criteria_ref` any more."""
+        return self.trunk_ref or self.criteria_ref
+
+    @model_validator(mode="after")
+    def _criteria_elsewhere_needs_a_trunk_here(self) -> RepoConfig:
+        """Refuse the one combination that cannot mean anything.
+
+        `trunk` falls back to `criteria_ref` for every config written before this
+        existed. Once the criteria live somewhere else that fallback is a ref in
+        the wrong repo, and the failure is the quiet kind: an issue run checks out
+        whatever that name happens to hit, or nothing. Guessing `main` here would
+        be the same bug with a friendlier face.
+        """
+        if self.criteria_repo and not self.trunk_ref:
+            raise ValueError(
+                f"{self.slug}: criteria_repo is set to {self.criteria_repo}, so "
+                "criteria_ref is a ref in THAT repo and cannot also be this one's "
+                "trunk. Add trunk_ref (the branch this repo's PRs target, e.g. main)."
+            )
+        return self
 
 
 class DockerConfig(_Strict):

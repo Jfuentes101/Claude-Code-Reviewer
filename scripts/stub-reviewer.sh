@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Everything the real reviewer does except call the model: clone from the mirror,
-# check the PR out, read the criteria off CRITERIA_REF, load the policy into the
+# check the PR out, read the criteria off CRITERIA_SLUG@CRITERIA_REF, load the policy into the
 # user scope, then emit a valid run envelope. Used by scripts/fleet-check to
 # exercise container spawning and isolation without paying for a review.
 #
 # STUB_HOLD controls how long it sits still, so containers overlap observably.
 set -euo pipefail
 
-: "${REPO_SLUG:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${CRITERIA_REF:?}" "${REVIEW_COMMAND:?}"
+: "${REPO_SLUG:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${CRITERIA_REF:?}" "${REVIEW_COMMANDS:?}"
+# the stub only exercises review mode, so TRUNK_REF is not read here; this one is,
+# and defaulting it would hide the wiring the stub exists to prove
+: "${CRITERIA_SLUG:?}"
 
 cat > /dev/null   # drain the preamble the orchestrator pipes in
 
@@ -24,8 +27,15 @@ gh pr checkout "$PR_NUMBER" >/dev/null
 branch="$(git branch --show-current)"
 head="$(git rev-parse --short HEAD)"
 
-criteria_bytes=$(gh api "repos/$REPO_SLUG/contents/$REVIEW_COMMAND?ref=$CRITERIA_REF" \
-  -H "Accept: application/vnd.github.raw" | wc -c)
+# summed over the list, so a fleet-check reports the criteria the real reviewer
+# would actually assemble rather than the first file of several
+criteria_bytes=0
+IFS=':' read -r -a _commands <<< "$REVIEW_COMMANDS"
+for _cmd in "${_commands[@]}"; do
+  _n=$(gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
+    -H "Accept: application/vnd.github.raw" | wc -c)
+  criteria_bytes=$((criteria_bytes + _n))
+done
 
 sleep "${STUB_HOLD:-8}"
 
