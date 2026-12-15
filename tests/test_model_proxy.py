@@ -394,7 +394,7 @@ def test_no_real_credential_reaches_the_container(tmp_path, backend, via):
     cfg = _cfg(tmp_path, backend=backend, model_proxy="http://model-proxy:8080")
     secrets = _secrets()
     argv = _docker_argv(cfg, secrets, cfg.repos[0], _pr(), name="n", via_endpoint=via)
-    env = _docker_env(cfg, secrets, via_endpoint=via)
+    env = _docker_env(cfg, secrets, cfg.repos[0], via_endpoint=via)
 
     assert "ANTHROPIC_API_KEY" not in argv and "ANTHROPIC_API_KEY" not in env
     assert not any(".credentials.json" in a for a in argv), (

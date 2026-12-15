@@ -98,7 +98,7 @@ def test_the_mirror_is_mounted_read_only(tmp_path):
 
 def test_the_reviewer_gets_the_read_only_token(tmp_path):
     cfg = _cfg(tmp_path)
-    assert _docker_env(cfg, _secrets())["GH_TOKEN"] == "read-token"
+    assert _docker_env(cfg, _secrets(), cfg.repos[0])["GH_TOKEN"] == "read-token"
 
 
 def test_no_secret_is_ever_written_into_the_command_line(tmp_path):
@@ -128,7 +128,7 @@ def test_api_backend_passes_the_key_and_mounts_no_credentials(tmp_path):
     cfg = _cfg(tmp_path)
     argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
     assert "ANTHROPIC_API_KEY" in argv
-    assert _docker_env(cfg, _secrets())["ANTHROPIC_API_KEY"] == "sk-ant"
+    assert _docker_env(cfg, _secrets(), cfg.repos[0])["ANTHROPIC_API_KEY"] == "sk-ant"
     assert not any(".credentials.json" in a for a in argv)
 
 
@@ -353,8 +353,9 @@ def test_a_run_sent_to_the_endpoint_brings_its_own_auth(tmp_path):
     assert "ANTHROPIC_BASE_URL=https://ollama.com" in argv
     assert "ANTHROPIC_AUTH_TOKEN" in argv
     assert "ANTHROPIC_API_KEY" not in argv
-    assert _docker_env(cfg, secrets, via_endpoint=True) == {
-        "GH_TOKEN": "read-token", "ANTHROPIC_AUTH_TOKEN": "k-ollama"
+    assert _docker_env(cfg, secrets, cfg.repos[0], via_endpoint=True) == {
+        "GH_TOKEN": "read-token", "GH_TOKEN_CRITERIA": "read-token",
+        "ANTHROPIC_AUTH_TOKEN": "k-ollama"
     }
     assert "k-ollama" not in " ".join(argv), "a token never goes in an argv"
 
@@ -372,7 +373,7 @@ def test_naming_an_account_model_does_not_move_the_run(tmp_path):
     assert not any(a.startswith("ANTHROPIC_BASE_URL") for a in argv)
     assert "ANTHROPIC_AUTH_TOKEN" not in argv
     assert any(".credentials.json" in a for a in argv), "the account's own session"
-    assert "ANTHROPIC_AUTH_TOKEN" not in _docker_env(cfg, secrets)
+    assert "ANTHROPIC_AUTH_TOKEN" not in _docker_env(cfg, secrets, cfg.repos[0])
 
 
 def test_a_run_sent_to_the_endpoint_mounts_no_credentials(tmp_path):
@@ -458,8 +459,8 @@ def test_a_fix_run_carries_no_github_token():
     cfg = _cfg(Path("/tmp")).model_copy(update={"fix_mcp": '{"mcpServers":{}}'})
     argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _issue(), name="n", mode="fix")
     assert "GH_TOKEN" not in argv
-    assert "GH_TOKEN" not in _docker_env(cfg, _secrets(), mode="fix")
-    assert "GH_TOKEN" in _docker_env(cfg, _secrets()), "a review still needs one"
+    assert "GH_TOKEN" not in _docker_env(cfg, _secrets(), cfg.repos[0], mode="fix")
+    assert "GH_TOKEN" in _docker_env(cfg, _secrets(), cfg.repos[0]), "a review still needs one"
 
 
 def test_each_mode_gets_the_standing_instructions_written_for_it():
@@ -785,3 +786,125 @@ def test_a_container_name_stays_legal_for_docker(tmp_path):
     cfg = _cfg(tmp_path)
     name = _stem(cfg, cfg.repos[0], _pr(), "glm-5.2:cloud")
     assert _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", f"robbie-{name}"), name
+
+
+# ---------------------------------------------------------------------------
+# One token per repository owner.
+#
+# A fine-grained PAT has exactly ONE resource owner. Criteria kept outside the
+# repo under review are therefore routinely under a DIFFERENT owner than the
+# code, and the token that checked the PR out cannot see them at all — the repo
+# is invisible to it, and the 404 that earns is the same 404 a wrong path gives.
+# ---------------------------------------------------------------------------
+
+def _loaded(cfg, monkeypatch, **env):
+    """`load_secrets` against a minimal environment, plus whatever the case adds."""
+    monkeypatch.setenv("GH_TOKEN", "write-token")
+    monkeypatch.setenv("GH_TOKEN_REVIEWER", "read-token")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant")
+    for name in ("GH_TOKEN_ACME_REVIEWER", "GH_TOKEN_ELSEWHERE_REVIEWER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return configmod.load_secrets(cfg)
+
+
+def test_one_owner_needs_no_per_owner_token(tmp_path):
+    """The ordinary config: everything under one owner, one token, nothing to set.
+
+    Backward compatibility rides on this — it is what every existing deployment
+    is, and the per-owner map must stay empty rather than demand a name.
+    """
+    cfg = _cfg(tmp_path)
+    env = _docker_env(cfg, _secrets(), cfg.repos[0])
+    assert env["GH_TOKEN"] == "read-token"
+    assert env["GH_TOKEN_CRITERIA"] == "read-token"
+
+
+def test_the_criteria_token_belongs_to_the_criteria_owner(tmp_path, monkeypatch):
+    """The whole point: code under one owner, criteria under another, two tokens.
+
+    With one token this review cannot start — the criteria fetch 404s on a repo
+    the reviewed repo's token cannot see.
+    """
+    cfg = _cfg(tmp_path, repos=[_repo(
+        criteria_repo="elsewhere/review-criteria", trunk_ref="main"
+    )])
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_ELSEWHERE_REVIEWER="elsewhere-token")
+    env = _docker_env(cfg, secrets, cfg.repos[0])
+    assert env["GH_TOKEN"] == "read-token", "the code is still read with the code's token"
+    assert env["GH_TOKEN_CRITERIA"] == "elsewhere-token"
+
+
+def test_the_reviewed_repo_uses_its_own_owners_token(tmp_path, monkeypatch):
+    """Routing is by owner, not by role: a named owner wins over the default."""
+    cfg = _cfg(tmp_path)
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_ACME_REVIEWER="acme-token")
+    env = _docker_env(cfg, secrets, cfg.repos[0])
+    assert env["GH_TOKEN"] == "acme-token"
+    assert env["GH_TOKEN_CRITERIA"] == "acme-token", "criteria default to the same repo"
+
+
+def test_a_token_for_an_owner_nobody_reviews_is_not_picked_up(tmp_path, monkeypatch):
+    """Owners come from the config, so a stray variable cannot route anything.
+
+    The environment is shared with every other tool on the host; reading it for
+    names that merely LOOK like this convention is how an unrelated token ends
+    up in a container.
+    """
+    cfg = _cfg(tmp_path)
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_STRANGER_REVIEWER="stranger-token")
+    assert secrets.owner_reviewer_tokens == {}
+    assert _docker_env(cfg, secrets, cfg.repos[0])["GH_TOKEN"] == "read-token"
+
+
+def test_an_owner_called_reviewer_does_not_capture_the_default_token(tmp_path, monkeypatch):
+    """`GH_TOKEN_REVIEWER` is the default read token, not owner "reviewer"'s.
+
+    Owners are looked up by name rather than parsed out of the environment, so
+    the one owner whose name collides with the convention cannot steal it.
+    """
+    cfg = _cfg(tmp_path, repos=[_repo(slug="reviewer/app")])
+    secrets = _loaded(cfg, monkeypatch)
+    assert secrets.owner_reviewer_tokens == {}, "GH_TOKEN_REVIEWER is not theirs"
+    assert secrets.reviewer_token("reviewer/app") == "read-token"
+    theirs = _loaded(cfg, monkeypatch, GH_TOKEN_REVIEWER_REVIEWER="actually-theirs")
+    assert theirs.reviewer_token("reviewer/app") == "actually-theirs"
+
+
+def test_an_owner_token_is_matched_case_insensitively(tmp_path, monkeypatch):
+    """GitHub owners are not case-sensitive and an env var name is upper-case."""
+    cfg = _cfg(tmp_path, repos=[_repo(slug="AcMe/app")])
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_ACME_REVIEWER="acme-token")
+    assert secrets.reviewer_token("AcMe/app") == "acme-token"
+
+
+def test_a_hyphen_in_an_owner_becomes_an_underscore(tmp_path, monkeypatch):
+    """`-` is legal in a GitHub owner and illegal in an environment variable."""
+    cfg = _cfg(tmp_path, repos=[_repo(slug="big-corp/app")])
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_BIG_CORP_REVIEWER="big-corp-token")
+    assert secrets.reviewer_token("big-corp/app") == "big-corp-token"
+
+
+def test_a_fix_run_carries_neither_github_token(tmp_path, monkeypatch):
+    """A fix run reads the mirror and reaches GitHub for nothing at all.
+
+    The criteria token is a second credential, so it is a second thing that must
+    not be in reach of code a poisoned report could steer.
+    """
+    cfg = _cfg(tmp_path, repos=[_repo(
+        criteria_repo="elsewhere/review-criteria", trunk_ref="main"
+    )])
+    secrets = _loaded(cfg, monkeypatch, GH_TOKEN_ELSEWHERE_REVIEWER="elsewhere-token")
+    env = _docker_env(cfg, secrets, cfg.repos[0], mode="fix")
+    assert "GH_TOKEN" not in env
+    assert "GH_TOKEN_CRITERIA" not in env
+
+
+def test_the_criteria_token_is_passed_to_the_container_by_name(tmp_path):
+    """By name, never by value: an argv is world-readable through /proc."""
+    cfg = _cfg(tmp_path)
+    argv = _docker_argv(cfg, _secrets(), cfg.repos[0], _pr(), name="n")
+    assert "GH_TOKEN_CRITERIA" in argv
+    assert "read-token" not in " ".join(argv)

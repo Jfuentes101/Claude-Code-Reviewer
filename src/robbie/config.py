@@ -461,6 +461,19 @@ class Secrets(_Strict):
     # and the push happens here. Unset = the fixer does not run.
     fixer_gh_token: SecretStr | None = None
     jane_token: SecretStr | None = None
+    # Read tokens keyed by the repository OWNER they can reach. A fine-grained PAT
+    # has exactly one resource owner, so a daemon whose repos — or whose criteria —
+    # span two owners cannot be served by one token however its permissions are
+    # set: the second owner's repos are not merely forbidden to it, they are
+    # invisible, and the 404 is indistinguishable from a wrong path. Empty is the
+    # ordinary case: one owner, and `reviewer_gh_token` is the whole of it.
+    owner_reviewer_tokens: dict[str, SecretStr] = {}
+
+    def reviewer_token(self, slug: str) -> str:
+        """The read token that can reach `slug`, chosen by its owner."""
+        owner = slug.split("/")[0].lower()
+        token = self.owner_reviewer_tokens.get(owner) or self.reviewer_gh_token
+        return token.get_secret_value()
 
 
 def load(path: str | Path | None = None) -> Config:
@@ -513,6 +526,27 @@ def _check_paths(cfg: Config) -> None:
         raise SystemExit(f"policy_dir {cfg.policy_dir} is not a directory")
 
 
+def _owner_env_name(owner: str) -> str:
+    """`GH_TOKEN_<OWNER>_REVIEWER`, with anything GitHub allows in a name folded to `_`.
+
+    Owners are read from the config rather than by scanning the environment for
+    names that look like this, so `GH_TOKEN_REVIEWER` is never mistaken for a
+    token belonging to an owner called "reviewer" — that one would be
+    `GH_TOKEN_REVIEWER_REVIEWER`.
+    """
+    return f"GH_TOKEN_{re.sub(r'[^A-Za-z0-9]', '_', owner).upper()}_REVIEWER"
+
+
+def _owner_reviewer_tokens(cfg: Config) -> dict[str, SecretStr]:
+    owners = {r.slug.split("/")[0] for r in cfg.repos}
+    owners |= {r.criteria_repo.split("/")[0] for r in cfg.repos if r.criteria_repo}
+    found: dict[str, SecretStr] = {}
+    for owner in sorted(owners):
+        if value := os.environ.get(_owner_env_name(owner), "").strip():
+            found[owner.lower()] = SecretStr(value)
+    return found
+
+
 def load_secrets(cfg: Config) -> Secrets:
     """Read secrets from env and fail loudly on whatever the backend needs.
 
@@ -537,6 +571,7 @@ def load_secrets(cfg: Config) -> Secrets:
         model_proxy_token=_optional_secret("MODEL_PROXY_TOKEN"),
         fixer_gh_token=_optional_secret("FIXER_GH_TOKEN"),
         jane_token=_optional_secret("JANE_TOKEN"),
+        owner_reviewer_tokens=_owner_reviewer_tokens(cfg),
     )
     if cfg.jane_socket and s.jane_token is None:
         raise SystemExit("jane_socket is set, so JANE_TOKEN has to be too")

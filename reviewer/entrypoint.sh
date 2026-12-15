@@ -75,7 +75,15 @@ if [[ "$MODE" == "review" ]]; then
   _i=0
   for _cmd in "${_commands[@]}"; do
     _i=$((_i + 1))
-    if ! part="$(gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
+    # GH_TOKEN_CRITERIA, not GH_TOKEN: a fine-grained PAT has exactly one resource
+    # owner, so criteria kept under a different owner than the repo under review
+    # are invisible to the token that checked the PR out — not forbidden,
+    # invisible, and the 404 is the same one a wrong path gives. Defaulted rather
+    # than required because a fix run carries no token at all and never reaches
+    # this line; unset from an older orchestrator means the old single-token
+    # behaviour, which is still right whenever both sit under one owner.
+    if ! part="$(GH_TOKEN="${GH_TOKEN_CRITERIA:-$GH_TOKEN}" \
+                 gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
                   -H "Accept: application/vnd.github.raw" 2>/dev/null)"; then
       echo "entrypoint: $_cmd not found on $CRITERIA_SLUG@$CRITERIA_REF" >&2
       exit 3
