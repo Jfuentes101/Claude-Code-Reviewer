@@ -408,6 +408,13 @@ Both are fine-grained tokens, **Only select repositories**, scoped to the repos 
 | **Commit statuses** | Read-only | — | what gate 6 judges and what the CI watch follows |
 | **Metadata** | Read-only | Read-only | mandatory; GitHub ticks it for you |
 
+**A second owner needs a second read token.** `GH_TOKEN_<OWNER>_REVIEWER` is a
+read token for ONE repository owner, used whenever the repo — or the criteria —
+being read belongs to that owner. `GH_TOKEN_REVIEWER` stays the fallback for any
+owner with no line of its own, so a one-owner deployment sets nothing. The name is
+the owner upper-cased with anything else folded to `_`, so owner `big-corp` is
+`GH_TOKEN_BIG_CORP_REVIEWER`.
+
 **There is no Checks permission for fine-grained tokens.** It is not hidden in the
 list — GitHub does not offer one, so *no* fine-grained token can read a check run.
 This matters more than it sounds: `gh pr view` does not null the unreadable node
@@ -431,9 +438,11 @@ returns 404s that look like a wrong slug until they do. Adding a permission late
 can send it back to pending.
 
 **One resource owner per token.** A fine-grained token cannot span an org repo and
-a personal one. Two repos under different owners in the same `repos[]` cannot be
-served by one `GH_TOKEN` — move them under one owner, because robbie has a single
-token for every repo it watches.
+a personal one, so two repos under different owners in the same `repos[]` cannot be
+**posted to** by one `GH_TOKEN` — the orchestrator holds a single write token for
+every repo it watches. *Reading* is no longer the same constraint:
+`GH_TOKEN_<OWNER>_REVIEWER` gives each owner its own read token, which is what lets
+`criteria_repo` name a repo the reviewed code's own token cannot see at all.
 
 **Classic tokens cannot do the read-only half.** `repo` is the only scope that
 reaches a private repo, and it is read *and* write, so `GH_TOKEN_REVIEWER` would
