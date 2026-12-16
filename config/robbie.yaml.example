@@ -134,6 +134,17 @@ repos:
     # so it cannot also name this repo's trunk, and guessing would be silent.
     # criteria_repo: acme/review-criteria
     # trunk_ref: main
+    #
+    # A criteria repo under a DIFFERENT owner needs its own token, and this is
+    # not a permissions question: a fine-grained PAT has exactly one resource
+    # owner, so the second owner's repos are invisible to it rather than
+    # forbidden — the fetch 404s and reads exactly like a wrong path. Set
+    #   GH_TOKEN_<OWNER>_REVIEWER
+    # for any owner that needs its own read token, upper-cased with anything
+    # else folded to `_` (`big-corp` -> GH_TOKEN_BIG_CORP_REVIEWER). Owners are
+    # read from this file, never scanned out of the environment, so an unrelated
+    # variable cannot route a token into a container. Unset for an owner means
+    # GH_TOKEN_REVIEWER, which is what a one-owner deployment already is.
     slack_channel: C01234567
     image: robbie-reviewer:latest
     ignore_checks: ["CodeRabbit"]

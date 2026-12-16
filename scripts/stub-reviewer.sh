@@ -11,6 +11,10 @@ set -euo pipefail
 # the stub only exercises review mode, so TRUNK_REF is not read here; this one is,
 # and defaulting it would hide the wiring the stub exists to prove
 : "${CRITERIA_SLUG:?}"
+# GH_TOKEN_CRITERIA is deliberately NOT required: it is absent on a fix run and
+# from an older orchestrator, and the fetch below falls back the same way the
+# real entrypoint does. A fleet-check against criteria under a second owner is
+# the thing that proves the fallback is not silently doing all the work.
 
 cat > /dev/null   # drain the preamble the orchestrator pipes in
 
@@ -32,7 +36,8 @@ head="$(git rev-parse --short HEAD)"
 criteria_bytes=0
 IFS=':' read -r -a _commands <<< "$REVIEW_COMMANDS"
 for _cmd in "${_commands[@]}"; do
-  _n=$(gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
+  _n=$(GH_TOKEN="${GH_TOKEN_CRITERIA:-$GH_TOKEN}" \
+       gh api "repos/$CRITERIA_SLUG/contents/$_cmd?ref=$CRITERIA_REF" \
     -H "Accept: application/vnd.github.raw" | wc -c)
   criteria_bytes=$((criteria_bytes + _n))
 done

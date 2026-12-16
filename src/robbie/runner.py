@@ -72,7 +72,7 @@ async def run_review(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, **_docker_env(cfg, secrets, via_endpoint=via_endpoint, mode=mode)},
+        env={**os.environ, **_docker_env(cfg, secrets, repo, via_endpoint=via_endpoint, mode=mode)},
     )
     try:
         out, err = await asyncio.wait_for(
@@ -294,7 +294,7 @@ def _docker_argv(
     if mode != "fix":
         # by name, not by value: an argv is world-readable through /proc, and the
         # docker CLI reads these out of its own environment (see _docker_env)
-        argv += ["-e", "GH_TOKEN"]
+        argv += ["-e", "GH_TOKEN", "-e", "GH_TOKEN_CRITERIA"]
     if cfg.docker.no_new_privileges:
         argv += ["--security-opt", "no-new-privileges"]
     network = cfg.docker.fix_network if mode == "fix" else cfg.docker.network
@@ -340,16 +340,25 @@ def _docker_argv(
 
 
 def _docker_env(
-    cfg: Config, secrets: Secrets, *, via_endpoint: bool = False, mode: str = "review"
+    cfg: Config, secrets: Secrets, repo: RepoConfig, *,
+    via_endpoint: bool = False, mode: str = "review"
 ) -> dict[str, str]:
     """The secrets `docker run -e NAME` picks up, kept out of the command line.
 
     The read-only token when one is configured, and with `model_proxy` set, no
     model credential at all.
+
+    `repo` is not optional, because the token is chosen by the OWNER of the repo
+    it will be used against and there is no safe guess: a default would send the
+    wrong owner's token and the 404 it earns reads exactly like a wrong path.
     """
     env: dict[str, str] = {}
     if mode != "fix":
-        env["GH_TOKEN"] = secrets.reviewer_gh_token.get_secret_value()
+        env["GH_TOKEN"] = secrets.reviewer_token(repo.slug)
+        # The criteria can live under an owner this repo's token cannot see, so
+        # they get their own. Usually the same token; passed always rather than
+        # only when it differs, so the entrypoint has one rule and not two.
+        env["GH_TOKEN_CRITERIA"] = secrets.reviewer_token(repo.criteria_slug)
     if cfg.model_proxy:
         env["ANTHROPIC_AUTH_TOKEN"] = _plain(secrets.model_proxy_token)
     elif via_endpoint:
